@@ -17,8 +17,8 @@ const FMT = { novel: 'Novel', screenplay: 'Screenplay', stage: 'Stage play' };
 const ALL = [...new Set(Object.values(STYLES).flat())];
 const BLANK = '<p data-s="chapter" data-cid="c1">Chapter 1</p><p data-s="body"><br></p>';
 
-/* ---------- optional Tiptap editor (opt in with ?editor=new) ---------- */
-const NEW_EDITOR = new URLSearchParams(location.search).get('editor') === 'new';
+/* ---------- Tiptap editor (default; falls back to the standard editor if it cannot load) ---------- */
+let NEW_EDITOR = new URLSearchParams(location.search).get('editor') !== 'classic'; // Tiptap is the default; ?editor=classic opens the standard editor
 let TT = null;
 const hasEditor = () => (NEW_EDITOR ? !!(TT && !TT.isDestroyed) : !!$('#page'));
 const curHtml = () => (NEW_EDITOR ? TT.getHTML() : $('#page').innerHTML);
@@ -64,7 +64,7 @@ async function mountEditor() {
     });
     setStatus(W.msId ? 'Loaded your latest save' : 'Not saved yet');
     drawChap();
-  } catch (e) { setStatus('The new editor couldn\u2019t load. Remove ?editor=new from the address to use the standard editor.', true); }
+  } catch (e) { NEW_EDITOR = false; if (W) { renderWriter(); setStatus('The new editor couldn\u2019t load, so the standard editor is in use.', true); } }
 }
 function onTT() {
   const seen = new Set(), fix = [];
@@ -214,7 +214,7 @@ const codexHtml = () => W.codex.length ? W.codex.map(c => `<div class="panel"><h
 function editorHtml() {
   return `<div class="ed"><section><div class="bar"><select id="fmt" aria-label="Format">${Object.keys(FMT).map(f => `<option value="${f}"${W.fmt === f ? ' selected' : ''}>${FMT[f]}</option>`).join('')}</select>
   <button class="btn sm" data-keep data-act="cmd" data-v="bold"><b>B</b></button><button class="btn sm" data-keep data-act="cmd" data-v="italic"><i>I</i></button><button class="btn sm" data-keep data-act="cmd" data-v="undo">Undo</button><button class="btn sm" data-keep data-act="cmd" data-v="redo">Redo</button>
-  <button class="btn primary" data-act="ckpt">Save checkpoint</button>${NEW_EDITOR ? '<span class="tag">New editor (test)</span>' : ''}<span class="muted" id="sst"></span></div>
+  <button class="btn primary" data-act="ckpt">Save checkpoint</button>${NEW_EDITOR ? '' : '<span class="tag">Standard editor</span>'}<span class="muted" id="sst"></span></div>
   <div class="qt">${STYLES[W.fmt].map(s => `<button class="btn sm" data-keep data-act="style" data-v="${s}">${s}</button>`).join('')}</div>
   <div id="page" class="page${W.fmt === 'novel' ? '' : ' mono'}"${NEW_EDITOR ? '' : ' contenteditable="true" spellcheck="true" aria-label="Manuscript"'}>${NEW_EDITOR ? '' : W.html}</div></section>
   <aside><div id="chap"></div><div id="finds"></div><div id="vers"></div></aside></div>`;
