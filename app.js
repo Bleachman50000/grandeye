@@ -17,6 +17,68 @@ const FMT = { novel: 'Novel', screenplay: 'Screenplay', stage: 'Stage play' };
 const ALL = [...new Set(Object.values(STYLES).flat())];
 const BLANK = '<p data-s="chapter" data-cid="c1">Chapter 1</p><p data-s="body"><br></p>';
 
+/* ---------- optional Tiptap editor (opt in with ?editor=new) ---------- */
+const NEW_EDITOR = new URLSearchParams(location.search).get('editor') === 'new';
+let TT = null;
+const hasEditor = () => (NEW_EDITOR ? !!(TT && !TT.isDestroyed) : !!$('#page'));
+const curHtml = () => (NEW_EDITOR ? TT.getHTML() : $('#page').innerHTML);
+const blocks = () => (TT ? [...TT.view.dom.children] : [...($('#page')?.children || [])]);
+// After Enter on a heading-type block, start the natural next block (for example chapter heading, then body text).
+const NEXT = { novel: { chapter: 'body' }, screenplay: { scene: 'action', character: 'dialogue' }, stage: { act: 'scene', scene: 'direction', character: 'dialogue' } };
+const TT_VERSION = '2.11.7';
+async function loadTiptap() {
+  const u = p => `https://esm.sh/@tiptap/${p}@${TT_VERSION}`;
+  const [core, kit, para] = await Promise.all([import(u('core')), import(u('starter-kit')), import(u('extension-paragraph'))]);
+  return { Editor: core.Editor, StarterKit: kit.default, Paragraph: para.default };
+}
+async function mountEditor() {
+  drawChap();
+  if (!NEW_EDITOR) { document.execCommand('defaultParagraphSeparator', false, 'p'); setStatus(W.msId ? 'Loaded your latest save' : 'Not saved yet'); return; }
+  setStatus('Loading the new editor\u2026');
+  try {
+    const { Editor, StarterKit, Paragraph } = await loadTiptap();
+    if (W?.tab !== 'editor' || !$('#page') || TT) return;
+    // One paragraph node carrying the same two attributes the standard editor saves: style (data-s) and chapter id (data-cid).
+    const Block = Paragraph.extend({
+      addAttributes() {
+        return {
+          s: { default: 'body', parseHTML: el => el.dataset.s || 'body', renderHTML: a => ({ 'data-s': a.s }) },
+          cid: { default: null, keepOnSplit: false, parseHTML: el => el.dataset.cid || null, renderHTML: a => (a.cid ? { 'data-cid': a.cid } : {}) }
+        };
+      },
+      addKeyboardShortcuts() {
+        return {
+          Enter: ({ editor }) => {
+            const next = NEXT[W.fmt]?.[editor.getAttributes('paragraph').s];
+            return next ? editor.chain().splitBlock().updateAttributes('paragraph', { s: next }).run() : false;
+          }
+        };
+      }
+    });
+    TT = new Editor({
+      element: $('#page'),
+      extensions: [StarterKit.configure({ paragraph: false, heading: false, blockquote: false, bulletList: false, orderedList: false, listItem: false, codeBlock: false, code: false, horizontalRule: false, strike: false }), Block],
+      content: W.html,
+      editorProps: { attributes: { 'aria-label': 'Manuscript', spellcheck: 'true' } },
+      onUpdate: onTT
+    });
+    setStatus(W.msId ? 'Loaded your latest save' : 'Not saved yet');
+    drawChap();
+  } catch (e) { setStatus('The new editor couldn\u2019t load. Remove ?editor=new from the address to use the standard editor.', true); }
+}
+function onTT() {
+  const seen = new Set(), fix = [];
+  TT.state.doc.forEach((n, pos) => {
+    if (n.attrs.s !== UNIT[W.fmt]) return;
+    if (!n.attrs.cid || seen.has(n.attrs.cid)) fix.push([pos, n.attrs]); else seen.add(n.attrs.cid);
+  });
+  if (fix.length) {
+    TT.commands.command(({ tr }) => { fix.forEach(([pos, at]) => tr.setNodeMarkup(pos, undefined, { ...at, cid: rid() })); return true; });
+    return; // that change triggers another update, which carries on from here
+  }
+  W.html = TT.getHTML(); drawChap(); later();
+}
+
 // Manuscript HTML is user content: rebuild it from a small whitelist before it is ever shown or edited.
 function clean(html, fmt = 'novel') {
   const t = document.createElement('template'); t.innerHTML = String(html || '');
@@ -77,7 +139,7 @@ document.addEventListener('input', e => {
   else if (e.target.id === 'wsearch' && A) { A.q = e.target.value; $('#wlist').innerHTML = writerRows(); }
 });
 document.addEventListener('change', e => {
-  if (e.target.id === 'fmt' && W) { W.fmt = e.target.value; W.html = clean($('#page').innerHTML, W.fmt); renderWriter(); later(); }
+  if (e.target.id === 'fmt' && W) { W.fmt = e.target.value; if (hasEditor()) W.html = clean(curHtml(), W.fmt); renderWriter(); later(); }
 });
 
 /* =====================================================================
@@ -134,15 +196,16 @@ async function openWriter(w) {
 }
 
 function renderWriter() {
+  if (TT) { TT.destroy(); TT = null; }
   const { writer, project, tab } = W;
   const tabs = [['overview', 'Overview'], ['codex', 'World codex'], ['editor', 'Editor']];
   show(`<header class="top"><div><strong>${esc(project.name)}</strong><div class="muted">${esc(project.project_type)} \u2022 ${esc(project.relationship)} \u2022 ${esc(writer.name)} (${esc(writer.role)})</div></div><button class="btn" data-act="wout">Sign out</button></header>
   <nav class="tabs" role="tablist">${tabs.map(([k, l]) => `<button class="tab" role="tab" aria-selected="${tab === k}" data-act="wtab" data-v="${k}">${l}</button>`).join('')}</nav>
   <main>${tab === 'overview' ? overviewHtml() : tab === 'codex' ? codexHtml() : editorHtml()}</main>`);
-  if (tab === 'editor') { document.execCommand('defaultParagraphSeparator', false, 'p'); drawChap(); drawFinds(); drawVers(); setStatus(W.msId ? 'Loaded your latest save' : 'Not saved yet'); }
+  if (tab === 'editor') { drawFinds(); drawVers(); mountEditor(); }
 }
-actions.wtab = b => { if (W.tab === 'editor' && $('#page')) { W.html = $('#page').innerHTML; clearTimeout(timer); saveNow('autosave'); } W.tab = b.dataset.v; renderWriter(); };
-actions.wout = async () => { clearTimeout(timer); if ($('#page')) { W.html = $('#page').innerHTML; await saveNow('autosave'); } await sb.auth.signOut(); W = null; writerGate(); };
+actions.wtab = b => { if (W.tab === 'editor' && hasEditor()) { W.html = curHtml(); clearTimeout(timer); saveNow('autosave'); } W.tab = b.dataset.v; renderWriter(); };
+actions.wout = async () => { clearTimeout(timer); if (hasEditor()) { W.html = curHtml(); await saveNow('autosave'); } if (TT) { TT.destroy(); TT = null; } await sb.auth.signOut(); W = null; writerGate(); };
 
 const overviewHtml = () => `<div class="panel"><h2>${esc(W.project.name)}</h2><p class="muted">Creative brief and authority notes from GGP</p><p style="white-space:pre-wrap">${esc(W.project.authority) || 'No brief has been added yet.'}</p></div>`;
 const codexHtml = () => W.codex.length ? W.codex.map(c => `<div class="panel"><h3 style="margin-top:0">${esc(c.name)} <span class="tag">${esc(c.kind)}</span></h3><p class="muted">${c.word_count} words${c.sections?.length ? ' \u2022 ' + c.sections.length + ' sections' : ''}</p><div class="reader">${esc(c.content)}</div></div>`).join('') : '<div class="panel muted">GGP hasn\u2019t added a codex to this project yet.</div>';
@@ -151,14 +214,19 @@ const codexHtml = () => W.codex.length ? W.codex.map(c => `<div class="panel"><h
 function editorHtml() {
   return `<div class="ed"><section><div class="bar"><select id="fmt" aria-label="Format">${Object.keys(FMT).map(f => `<option value="${f}"${W.fmt === f ? ' selected' : ''}>${FMT[f]}</option>`).join('')}</select>
   <button class="btn sm" data-keep data-act="cmd" data-v="bold"><b>B</b></button><button class="btn sm" data-keep data-act="cmd" data-v="italic"><i>I</i></button><button class="btn sm" data-keep data-act="cmd" data-v="undo">Undo</button><button class="btn sm" data-keep data-act="cmd" data-v="redo">Redo</button>
-  <button class="btn primary" data-act="ckpt">Save checkpoint</button><span class="muted" id="sst"></span></div>
+  <button class="btn primary" data-act="ckpt">Save checkpoint</button>${NEW_EDITOR ? '<span class="tag">New editor (test)</span>' : ''}<span class="muted" id="sst"></span></div>
   <div class="qt">${STYLES[W.fmt].map(s => `<button class="btn sm" data-keep data-act="style" data-v="${s}">${s}</button>`).join('')}</div>
-  <div id="page" class="page${W.fmt === 'novel' ? '' : ' mono'}" contenteditable="true" spellcheck="true" aria-label="Manuscript">${W.html}</div></section>
+  <div id="page" class="page${W.fmt === 'novel' ? '' : ' mono'}"${NEW_EDITOR ? '' : ' contenteditable="true" spellcheck="true" aria-label="Manuscript"'}>${NEW_EDITOR ? '' : W.html}</div></section>
   <aside><div id="chap"></div><div id="finds"></div><div id="vers"></div></aside></div>`;
 }
 const setStatus = (t, bad) => { const e = $('#sst'); if (e) { e.textContent = t; e.className = bad ? 'err' : 'muted'; } };
-actions.cmd = b => document.execCommand(b.dataset.v);
+actions.cmd = b => {
+  if (!TT) return document.execCommand(b.dataset.v);
+  const c = { bold: 'toggleBold', italic: 'toggleItalic', undo: 'undo', redo: 'redo' }[b.dataset.v];
+  if (c) TT.chain().focus()[c]().run();
+};
 actions.style = b => {
+  if (TT) { TT.chain().focus().updateAttributes('paragraph', { s: b.dataset.v }).run(); return; }
   const n = getSelection().anchorNode, blk = (n?.nodeType === 1 ? n : n?.parentElement)?.closest('#page > *');
   if (blk) { blk.dataset.s = b.dataset.v; onEdit(); }
 };
@@ -173,17 +241,17 @@ function normalize() {
 }
 function onEdit() { normalize(); W.html = $('#page').innerHTML; drawChap(); later(); }
 const later = () => { clearTimeout(timer); timer = setTimeout(() => saveNow('autosave'), 2500); };
-const docText = () => [...$('#page').children].map(b => b.textContent).join('\n');
+const docText = () => blocks().map(b => b.textContent).join('\n');
 
 function drawChap() {
   const el = $('#chap'); if (!el) return;
-  const units = [...$('#page').querySelectorAll(`[data-s="${UNIT[W.fmt]}"]`)];
+  const units = blocks().filter(b => b.dataset.s === UNIT[W.fmt]);
   el.innerHTML = `<h3>${FMT[W.fmt] === 'Novel' ? 'Chapters' : 'Sections'}</h3>` + (units.map(u => `<div class="chap"><button class="link" data-act="jump" data-v="${esc(u.dataset.cid)}">${esc(u.textContent.slice(0, 40) || 'Untitled')}</button><textarea data-sum="${esc(u.dataset.cid)}" placeholder="What happens here" aria-label="Summary">${esc(W.sums[u.dataset.cid] || '')}</textarea></div>`).join('') || '<p class="muted">Add a heading style to start a list.</p>');
 }
 actions.jump = b => $(`#page [data-cid="${b.dataset.v}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
 
 async function saveNow(trigger) {
-  if (!W || !$('#page')) return;
+  if (!W || !hasEditor()) return;
   setStatus('Saving\u2026');
   const text = docText();
   try {

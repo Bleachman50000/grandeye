@@ -47,3 +47,5 @@ aside h3:first-child{margin-top:0}
 .chap{padding:6px 0;border-top:1px solid var(--line)}.chap:first-child{border-top:0}
 .chap textarea{min-height:48px;font-size:13px;margin-top:4px}
 .link{background:none;border:0;padding:0;color:var(--accent);font:inherit;cursor:pointer;text-align:left}
+.page .ProseMirror{outline:none;min-height:380px}
+.page .ProseMirror>*{margin:0 0 .6em}
