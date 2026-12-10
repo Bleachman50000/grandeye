@@ -1,5 +1,8 @@
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/+esm';
 import { SUPABASE_URL, SUPABASE_KEY } from './config.js';
+import { runEngine, scoreAgainstKey, sentences } from './engine.js';
+import { loadRecognizers, loadNli } from './engine-deps.js';
+const CLS = { canon_contradiction: 'Canon contradiction', internal_contradiction: 'Internal contradiction', character_deviation: 'Character deviation', timeline_deviation: 'Timeline deviation', worldbuilding_deviation: 'Worldbuilding deviation', new_canon_proposal: 'New canon proposal', unresolved_ambiguity: 'Unresolved', adaptation_difference: 'Adaptation difference' };
 
 /* ---------- helpers ---------- */
 const $ = (s, r = document) => r.querySelector(s);
@@ -265,7 +268,7 @@ async function saveNow(trigger) {
       drawVers();
     }
     setStatus('Saved ' + new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }));
-    await scan(text);
+    await scan(text, trigger);
   } catch (e) { setStatus('Couldn\u2019t save: ' + (e.message || 'unknown error'), true); }
 }
 function drawVers() {
@@ -274,26 +277,47 @@ function drawVers() {
 }
 
 /* notes from Eye */
-async function scan(text) {
+async function scan(text, trigger) {
   const low = text.toLowerCase();
   const stale = W.flags.filter(f => f.source === 'auto' && f.status === 'Open' && !low.includes(f.dedupe_key.slice(2)));
   if (stale.length) { await sb.from('flags').update({ status: 'Resolved in draft' }).in('id', stale.map(f => f.id)); stale.forEach(f => { f.status = 'Resolved in draft'; }); }
   if (W.codex.length) {
     const have = new Set(W.flags.map(f => f.dedupe_key));
-    const fresh = quickFlags(text, W.codex.map(c => c.content).join('\n')).filter(f => !have.has(f.dedupe_key));
+    const fresh = quickFlags(sentences(text).map(s => s.text).join('\n'), W.codex.map(c => c.content).join('\n')).filter(f => !have.has(f.dedupe_key));
+    if (fresh.length) {
+      const { data, error } = await sb.from('flags').insert(fresh.map(f => ({ ...f, classification: 'new_canon_proposal', severity: 'low', manuscript_id: W.msId, writer_id: W.writer.id }))).select();
+      if (!error && data) W.flags.push(...data);
+    }
+  }
+  await engineCheck(text, trigger);
+  drawFinds();
+}
+// Number and date checks run on every save. The sentence-pair contradiction model runs on checkpoints.
+let engineDeps = null;
+async function engineCheck(text, trigger) {
+  if (!W.codex.length || !W.msId) return;
+  const deep = trigger === 'checkpoint', time = () => new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+  try {
+    engineDeps ||= { rec: await loadRecognizers() };
+    if (deep && engineDeps.nli === undefined) engineDeps.nli = await loadNli(m => setStatus(m));
+    const found = await runEngine({ codexText: W.codex.map(c => c.content).join('\n'), draftText: text, codexName: W.codex[0].name, rec: engineDeps.rec, nli: deep ? engineDeps.nli : null, onStatus: m => setStatus(m) });
+    const flat = s => s.replace(/\s+/g, ' ').toLowerCase(), low = flat(text), have = new Set(W.flags.map(f => f.dedupe_key));
+    const stale = W.flags.filter(f => f.source === 'engine' && f.status === 'Open' && f.new_statement && !low.includes(flat(f.new_statement)));
+    if (stale.length) { await sb.from('flags').update({ status: 'Resolved in draft' }).in('id', stale.map(f => f.id)); stale.forEach(f => { f.status = 'Resolved in draft'; }); }
+    const fresh = found.filter(f => !have.has(f.dedupe_key));
     if (fresh.length) {
       const { data, error } = await sb.from('flags').insert(fresh.map(f => ({ ...f, manuscript_id: W.msId, writer_id: W.writer.id }))).select();
       if (!error && data) W.flags.push(...data);
     }
-  }
-  drawFinds();
+    setStatus(deep ? `Saved and checked ${time()}${engineDeps.nli ? '' : ' (contradiction checker unavailable)'}` : `Saved ${time()}`);
+  } catch (e) { setStatus('The check hit a problem: ' + (e.message || 'unknown'), true); }
 }
 function drawFinds() {
   const el = $('#finds'); if (!el) return;
-  const open = W.flags.filter(f => f.status === 'Open'), shown = W.allF ? open : open.slice(0, 3), done = W.flags.length - open.length;
+  const rank = { high: 0, medium: 1, low: 2 }, open = W.flags.filter(f => f.status === 'Open').sort((x, y) => (rank[x.severity] ?? 2) - (rank[y.severity] ?? 2)), shown = W.allF ? open : open.slice(0, 3), done = W.flags.length - open.length;
   el.innerHTML = '<h3>Eye\u2019s notes</h3><p class="muted">Eye checks quietly each time you save. These are questions, not verdicts.</p>'
     + (W.codex.length ? '' : '<p class="muted">No codex for this project yet, so there is nothing to compare against.</p>')
-    + (shown.map(f => `<div class="flag"><span class="tag">${esc(f.category)}</span> <strong>${esc(f.title)}</strong><p class="muted">${esc(f.question)}</p>${f.evidence ? `<q>${esc(f.evidence)}</q>` : ''}<input id="fr-${f.id}" placeholder="Add context if you like" aria-label="Your response"><div class="row"><button class="btn sm" data-act="flag" data-v="int" data-id="${f.id}">Intentional</button><button class="btn sm" data-act="flag" data-v="dis" data-id="${f.id}">Not an issue</button><button class="btn sm" data-act="flag" data-v="esc" data-id="${f.id}">Share with GGP</button><button class="btn sm" data-act="flag" data-v="send" data-id="${f.id}">Send note</button></div></div>`).join('') || '<p class="muted">Nothing needs your attention.</p>')
+    + (shown.map(f => `<div class="flag"><span class="tag">${esc(CLS[f.classification] || f.category)}</span> ${f.severity ? `<span class="tag">${esc(f.severity)}</span> ` : ''}<strong>${esc(f.title)}</strong><p class="muted">${esc(f.question)}</p>${f.canon_statement ? `<q>Source (${esc(f.canon_ref?.location || '')}): ${esc(f.canon_statement)}</q><q>Draft (${esc(f.new_ref?.location || '')}): ${esc(f.new_statement)}</q>` : f.evidence ? `<q>${esc(f.evidence)}</q>` : ''}${f.suggested_resolution ? `<p class="muted">${esc(f.suggested_resolution)}</p>` : ''}<input id="fr-${f.id}" placeholder="Add context if you like" aria-label="Your response"><div class="row"><button class="btn sm" data-act="flag" data-v="int" data-id="${f.id}">Intentional</button><button class="btn sm" data-act="flag" data-v="dis" data-id="${f.id}">Not an issue</button><button class="btn sm" data-act="flag" data-v="esc" data-id="${f.id}">Share with GGP</button><button class="btn sm" data-act="flag" data-v="send" data-id="${f.id}">Send note</button></div></div>`).join('') || '<p class="muted">Nothing needs your attention.</p>')
     + (open.length > shown.length ? `<button class="btn sm" data-act="moreF">Show ${open.length - shown.length} more</button>` : '') + (done ? `<p class="muted">${done} handled</p>` : '');
 }
 actions.moreF = () => { W.allF = true; drawFinds(); };
@@ -335,15 +359,15 @@ async function adminLoad() {
   Object.assign(A, { projects, writers });
 }
 function renderAdmin() {
-  const tabs = [['projects', 'Projects'], ['writers', 'Writers'], ['attn', 'Needs attention']];
+  const tabs = [['projects', 'Projects'], ['writers', 'Writers'], ['attn', 'Needs attention'], ['test', 'Engine test']];
   show(`<header class="top"><strong>GrandEye admin</strong><button class="btn" data-act="aout">Sign out</button></header>
   <nav class="tabs" role="tablist">${tabs.map(([k, l]) => `<button class="tab" role="tab" aria-selected="${A.tab === k}" data-act="atab" data-v="${k}">${l}</button>`).join('')}</nav>
-  <main>${A.tab === 'projects' ? (A.pid ? projectHtml() : projectsHtml()) : A.tab === 'writers' ? (A.wid ? writerHtml() : writersHtml()) : attnHtml()}</main>`);
+  <main>${A.tab === 'projects' ? (A.pid ? projectHtml() : projectsHtml()) : A.tab === 'writers' ? (A.wid ? writerHtml() : writersHtml()) : A.tab === 'test' ? testHtml() : attnHtml()}</main>`);
 }
 actions.aout = async () => { await sb.auth.signOut(); A = null; adminLogin(); };
 actions.atab = async b => {
   A.tab = b.dataset.v; A.pid = null; A.wid = null;
-  try { if (A.tab === 'attn') await loadAttn(); } catch (e) { A.err = e.message; }
+  try { if (A.tab === 'attn') await loadAttn(); if (A.tab === 'test') await loadTestData(); } catch (e) { A.err = e.message; }
   renderAdmin();
 };
 actions.aback = () => { A.pid = null; A.wid = null; A.reveal = false; renderAdmin(); };
@@ -436,6 +460,31 @@ async function loadAttn() {
 function attnHtml() {
   return `${errBox()}<div class="panel"><h3 style="margin-top:0">Needs attention</h3><p class="muted">Notes writers shared with GGP, and notes left unanswered for 3 days.</p>${(A.attn || []).map(f => `<div class="row"><div class="grow"><strong>${esc(f.writers?.name)}</strong> <span class="tag">${esc(f.category)}</span><div>${esc(f.title)}</div><div class="muted">${f.status === 'Open' ? 'Unanswered for ' + Math.floor((Date.now() - new Date(f.created_at)) / 864e5) + ' days' : 'Shared by the writer'}${f.response ? ' \u2022 \u201C' + esc(f.response) + '\u201D' : ''}</div></div><button class="btn sm" data-act="wopen" data-id="${f.writer_id}">Open manuscript</button></div>`).join('') || '<p class="muted">Nothing needs GGP right now.</p>'}</div>`;
 }
+
+/* engine test: run the engine on a codex and a manuscript, and score it against an answer key file */
+const htmlToText = html => { const t = document.createElement('template'); t.innerHTML = clean(html); return [...t.content.children].map(b => b.textContent).join('\n'); };
+async function loadTestData() {
+  [A.cx, A.mss] = await Promise.all([q(sb.from('codex_entries').select('id,name,word_count')), q(sb.from('manuscripts').select('id,writer_id,word_count'))]);
+}
+function testHtml() {
+  return `${errBox()}<div class="panel"><h3 style="margin-top:0">Engine test</h3><p class="muted">Runs the alert engine on one codex and one manuscript, then scores it against an answer key file. The first run downloads the contradiction model, so it can take a minute.</p>
+  <label for="tcx">Codex</label><select id="tcx">${(A.cx || []).map(c => `<option value="${c.id}">${esc(c.name)} (${c.word_count} words)</option>`).join('')}</select>
+  <label for="tms">Manuscript</label><select id="tms">${(A.mss || []).map(m => `<option value="${m.id}">${esc(A.writers.find(w => w.id === m.writer_id)?.name || 'Writer')} (${m.word_count} words)</option>`).join('')}</select>
+  <label for="tkey">Answer key (expected_findings.json, optional)</label><input id="tkey" type="file" accept=".json,application/json">
+  <button class="btn primary" data-act="runtest">Run test</button> <span class="muted" id="tst"></span></div><div id="tout"></div>`;
+}
+actions.runtest = guard(async () => {
+  const st = m => { const e = $('#tst'); if (e) e.textContent = m; };
+  st('Loading\u2026');
+  const [cx, ms] = await Promise.all([q(sb.from('codex_entries').select('name,content').eq('id', $('#tcx').value).single()), q(sb.from('manuscripts').select('content').eq('id', $('#tms').value).single())]);
+  const rec = await loadRecognizers(), nli = await loadNli(st), t0 = Date.now();
+  const alerts = await runEngine({ codexText: cx.content, draftText: htmlToText(ms.content), codexName: cx.name, rec, nli, onStatus: st });
+  const file = $('#tkey').files[0], sc = file ? scoreAgainstKey(alerts, JSON.parse(await file.text())) : null;
+  st(`Done in ${Math.round((Date.now() - t0) / 1000)} s. Number reader: ${rec ? 'Recognizers-Text' : 'built-in fallback'}. Contradiction checker: ${nli ? 'on' : 'unavailable'}.`);
+  const rows = sc ? sc.required.map(r => `<div class="row"><span>${r.found ? '\u2713' : '\u2717'} ${esc(r.id)} ${esc(r.entity)}</span><span class="muted">${r.found ? esc(r.found.title) : 'not found'}</span></div>`).join('') : '';
+  $('#tout').innerHTML = `<div class="panel"><h3 style="margin-top:0">${sc ? `Required findings found: ${sc.found} of ${sc.total}` : 'Result'}</h3>${rows}${sc && sc.bad.length ? `<p class="err">Alerts that should not exist: ${sc.bad.map(b => esc(b.rule)).join('; ')}</p>` : ''}</div>
+  <div class="panel"><h3 style="margin-top:0">All alerts (${alerts.length})</h3>${alerts.map(x => `<div class="flag"><span class="tag">${esc(CLS[x.classification])}</span> <span class="tag">${esc(x.severity)}</span> <strong>${esc(x.title)}</strong><q>Source: ${esc(x.canon_statement || '')}</q><q>Draft: ${esc(x.new_statement)}</q></div>`).join('') || '<p class="muted">No alerts.</p>'}</div>`;
+});
 
 /* ---------- start ---------- */
 const route = () => (location.hash === '#admin' ? adminStart() : writerStart());
