@@ -23,14 +23,18 @@ export function loadNli(onStatus = () => {}) {
       const T = await import(`https://cdn.jsdelivr.net/npm/@huggingface/transformers@${HF_VERSION}`);
       T.env.allowLocalModels = false;
       const [tok, model] = await Promise.all([T.AutoTokenizer.from_pretrained(NLI_MODEL), T.AutoModelForSequenceClassification.from_pretrained(NLI_MODEL)]);
-      const labels = model.config.id2label || {};
-      return async (premise, hypothesis) => {
-        const inputs = tok(premise, { text_pair: hypothesis, padding: true, truncation: true });
-        const { logits } = await model(inputs);
-        const l = Array.from(logits.data), mx = Math.max(...l), e = l.map(x => Math.exp(x - mx)), z = e.reduce((a, b) => a + b, 0), out = {};
-        e.forEach((x, i) => { const n = String(labels[i] || '').toLowerCase(); out[n.includes('contra') ? 'contradiction' : n.includes('entail') ? 'entailment' : 'neutral'] = x / z; });
-        return out;
+      const probs = async (p, h) => {
+        const { logits } = await model(tok(p, { text_pair: h, padding: true, truncation: true }));
+        const l = Array.from(logits.data), mx = Math.max(...l), e = l.map(x => Math.exp(x - mx)), z = e.reduce((a, b) => a + b, 0);
+        return e.map(x => x / z);
       };
+      // Label order differs between models, so work it out from three sentence pairs whose answers are known.
+      const base = 'A man is eating pizza.', top = a => a.indexOf(Math.max(...a));
+      const eIdx = top(await probs(base, base)), cIdx = top(await probs(base, 'A man is sleeping.')), nIdx = top(await probs(base, 'A woman is waiting at a bus stop.'));
+      if (new Set([eIdx, cIdx, nIdx]).size !== 3) return null; // calibration failed: do not guess
+      const fn = async (premise, hypothesis) => { const p = await probs(premise, hypothesis); return { contradiction: p[cIdx], entailment: p[eIdx], neutral: p[nIdx] }; };
+      fn.calibration = { entail: eIdx, contradict: cIdx, unrelated: nIdx, configLabels: model.config.id2label };
+      return fn;
     } catch { return null; }
   })();
   return nliP;

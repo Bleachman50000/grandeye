@@ -151,8 +151,9 @@ export function pairUp(aSents, bSents, { same = false, max = 100, perSentence = 
   return pairs.sort((x, y) => y.score - x.score).slice(0, max);
 }
 const RULEY = /\b(never|always|must|rule|law|forbidden|promise|bargain)\b/i;
+const HEADY = /^(act|chapter|scene|epilogue|prologue|int|ext)\b/i;
 
-export async function runEngine({ codexText, draftText, codexName = 'codex', rec = null, nli = null, onStatus = () => {}, maxPairs = 100, threshold = 0.85 }) {
+export async function runEngine({ codexText, draftText, codexName = 'codex', rec = null, nli = null, onStatus = () => {}, maxPairs = 100, threshold = 0.97 }) {
   const canonS = sentences(codexText, codexName), draftS = sentences(draftText, 'draft');
   const alerts = numericAlerts(factsFrom(canonS, rec), factsFrom(draftS, rec));
   if (nli) {
@@ -162,6 +163,7 @@ export async function runEngine({ codexText, draftText, codexName = 'codex', rec
     ];
     let n = 0;
     for (const j of jobs) {
+      if (j.a.text.split(/\s+/).length < 5 || j.b.text.split(/\s+/).length < 5 || HEADY.test(j.a.text) || HEADY.test(j.b.text)) continue;
       onStatus(`Checking sentence pairs ${++n} of ${jobs.length}\u2026`);
       let r; try { r = await nli(j.a.text, j.b.text); } catch { continue; }
       const p = r.contradiction ?? 0;

@@ -2,6 +2,7 @@ import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js
 import { SUPABASE_URL, SUPABASE_KEY } from './config.js';
 import { runEngine, scoreAgainstKey, sentences } from './engine.js';
 import { loadRecognizers, loadNli } from './engine-deps.js';
+const PAIR_CHECK = false; // the sentence-pair check stays off for writers until it passes the model check on the admin Engine test page
 const CLS = { canon_contradiction: 'Canon contradiction', internal_contradiction: 'Internal contradiction', character_deviation: 'Character deviation', timeline_deviation: 'Timeline deviation', worldbuilding_deviation: 'Worldbuilding deviation', new_canon_proposal: 'New canon proposal', unresolved_ambiguity: 'Unresolved', adaptation_difference: 'Adaptation difference' };
 
 /* ---------- helpers ---------- */
@@ -296,7 +297,7 @@ async function scan(text, trigger) {
 let engineDeps = null;
 async function engineCheck(text, trigger) {
   if (!W.codex.length || !W.msId) return;
-  const deep = trigger === 'checkpoint', time = () => new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+  const deep = PAIR_CHECK && trigger === 'checkpoint', time = () => new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
   try {
     engineDeps ||= { rec: await loadRecognizers() };
     if (deep && engineDeps.nli === undefined) engineDeps.nli = await loadNli(m => setStatus(m));
@@ -471,7 +472,7 @@ function testHtml() {
   <label for="tcx">Codex</label><select id="tcx">${(A.cx || []).map(c => `<option value="${c.id}">${esc(c.name)} (${c.word_count} words)</option>`).join('')}</select>
   <label for="tms">Manuscript</label><select id="tms">${(A.mss || []).map(m => `<option value="${m.id}">${esc(A.writers.find(w => w.id === m.writer_id)?.name || 'Writer')} (${m.word_count} words)</option>`).join('')}</select>
   <label for="tkey">Answer key (expected_findings.json, optional)</label><input id="tkey" type="file" accept=".json,application/json">
-  <button class="btn primary" data-act="runtest">Run test</button> <span class="muted" id="tst"></span></div><div id="tout"></div>`;
+  <button class="btn primary" data-act="runtest">Run test</button> <button class="btn" data-act="modeltest">Check the model</button> <span class="muted" id="tst"></span></div><div id="tout"></div>`;
 }
 actions.runtest = guard(async () => {
   const st = m => { const e = $('#tst'); if (e) e.textContent = m; };
@@ -484,6 +485,20 @@ actions.runtest = guard(async () => {
   const rows = sc ? sc.required.map(r => `<div class="row"><span>${r.found ? '\u2713' : '\u2717'} ${esc(r.id)} ${esc(r.entity)}</span><span class="muted">${r.found ? esc(r.found.title) : 'not found'}</span></div>`).join('') : '';
   $('#tout').innerHTML = `<div class="panel"><h3 style="margin-top:0">${sc ? `Required findings found: ${sc.found} of ${sc.total}` : 'Result'}</h3>${rows}${sc && sc.bad.length ? `<p class="err">Alerts that should not exist: ${sc.bad.map(b => esc(b.rule)).join('; ')}</p>` : ''}</div>
   <div class="panel"><h3 style="margin-top:0">All alerts (${alerts.length})</h3>${alerts.map(x => `<div class="flag"><span class="tag">${esc(CLS[x.classification])}</span> <span class="tag">${esc(x.severity)}</span> <strong>${esc(x.title)}</strong><q>Source: ${esc(x.canon_statement || '')}</q><q>Draft: ${esc(x.new_statement)}</q></div>`).join('') || '<p class="muted">No alerts.</p>'}</div>`;
+});
+
+actions.modeltest = guard(async () => {
+  const st = m => { const e = $('#tst'); if (e) e.textContent = m; };
+  const nli = await loadNli(st);
+  if (!nli) { $('#tout').innerHTML = '<div class="panel"><p class="err">The contradiction model could not load or could not be calibrated, so it stays off.</p></div>'; st(''); return; }
+  const cases = [['A man is eating pizza.', 'A man is sleeping.', 'contradiction'], ['The gate is locked.', 'The gate is open.', 'contradiction'], ['Inside, she found no bell.', 'A massive bronze bell hangs above them.', 'contradiction'], ['Elowen is a small child.', 'Elowen is a young girl.', 'entailment'], ['Merchants open their stalls.', 'They cut its roots and tore open the boundary.', 'neutral']];
+  const rows = [];
+  for (const [p, h, want] of cases) {
+    const r = await nli(p, h), got = Object.keys(r).sort((x, y) => r[y] - r[x])[0];
+    rows.push(`<div class="row"><span>${got === want ? '\u2713' : '\u2717'} ${esc(p)} / ${esc(h)}</span><span class="muted">expected ${want}, got ${got} (${Math.round(r.contradiction * 100)}% contradict, ${Math.round(r.entailment * 100)}% agree, ${Math.round(r.neutral * 100)}% unrelated)</span></div>`);
+  }
+  st('Model check done.');
+  $('#tout').innerHTML = `<div class="panel"><h3 style="margin-top:0">Contradiction model check</h3>${rows.join('')}<p class="muted">Calibration: ${esc(JSON.stringify(nli.calibration))}</p></div>`;
 });
 
 /* ---------- start ---------- */
